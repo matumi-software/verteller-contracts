@@ -106,6 +106,16 @@ pub struct Segment {
     /// before pause markers existed load as 0.
     #[serde(default)]
     pub pause_after_ms: u32,
+    /// The id of the voice's profile this piece is read in, when the script asked for one with
+    /// `{use Name}`. Left out for the default profile, and for jobs saved before profiles existed.
+    /// It is what the job keeps, so a profile renamed or removed later does not change a saved job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub profile_id: Option<String>,
+    /// The name that profile had when the job was made, for showing. Set with `profile_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub profile: Option<String>,
     /// Where it is.
     pub state: SegmentState,
     /// Length of its audio, set when it is ready.
@@ -736,6 +746,8 @@ mod tests {
             ends_paragraph,
             pause_before_ms: 0,
             pause_after_ms: 0,
+            profile_id: None,
+            profile: None,
             state: if seconds.is_some() {
                 SegmentState::Ready
             } else {

@@ -303,6 +303,11 @@ impl From<crate::Error> for ApiError {
             E::ProfileExists(_) => Self::new(StatusCode::CONFLICT, "voice_exists", detail),
             E::DisplayNameTaken(_) => Self::new(StatusCode::CONFLICT, "voice_name_taken", detail),
             E::ProfileNotFound(_) => Self::new(StatusCode::NOT_FOUND, "voice_not_found", detail),
+            E::DeliveryProfileNotFound(_) => {
+                Self::new(StatusCode::NOT_FOUND, "profile_not_found", detail)
+            }
+            E::ProfileNameTaken(_) => Self::new(StatusCode::CONFLICT, "profile_exists", detail),
+            E::SampleNotFound(_) => Self::new(StatusCode::NOT_FOUND, "sample_not_found", detail),
             E::Cancelled => Self::new(StatusCode::CONFLICT, "job_cancelled", detail),
             E::OutOfMemory(_) => {
                 tracing::error!("{detail}");

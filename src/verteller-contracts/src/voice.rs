@@ -16,7 +16,7 @@
 //! choice in `profile.json`. [`VoiceProfile::voice_path`] is the file a speech model uses: the
 //! cleaned copy while cleaning is on, the reference otherwise.
 
-use crate::{Audio, DEFAULT_MODEL, Error, Result};
+use crate::{Audio, DEFAULT_MODEL, Error, Result, echo};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -130,6 +130,97 @@ impl SampleSource {
     }
 }
 
+/// What the default profile of every voice is called. A script's `{use Default}` names it, so no
+/// other profile may take the name.
+pub const DEFAULT_PROFILE_NAME: &str = "Default";
+
+/// The most profiles one voice has besides its default.
+pub const MAX_PROFILES: usize = 20;
+
+/// The most extra samples (recordings besides the voice's own) one voice has.
+pub const MAX_SAMPLES: usize = 8;
+
+/// The longest profile name, in characters.
+pub const MAX_PROFILE_NAME_CHARS: usize = 40;
+
+/// The most earlier names a profile remembers, so a script written before a rename still reads.
+pub const MAX_PROFILE_ALIASES: usize = 10;
+
+/// An extra recording of a voice, kept in `samples/<id>/` of the voice's folder (`reference.wav`,
+/// and `clean.wav` once a clean-up was applied). The voice's own recording is not one of these: its
+/// fields are the voice's own (`transcript`, `cleanup`, `sample_seconds`, `sample_source`). The
+/// voice's consent covers every sample, because they are all of the same speaker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    /// `smp_` and six hex characters. It never changes.
+    pub id: String,
+    /// What this recording says, when it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    /// The clean-up of this recording, once one was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<VoiceCleanup>,
+    /// How much of this recording the model uses, as [`VoiceProfile::sample_seconds`] does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_seconds: Option<f32>,
+    /// What this sample reads, as [`VoiceProfile::sample_source`] does.
+    #[serde(default, skip_serializing_if = "SampleSource::is_default")]
+    pub sample_source: SampleSource,
+}
+
+/// A named way a voice is read, for a script to ask for with `{use Name}`: its own settings, and
+/// the sample it clones from. The names are the person's. Every voice also has a default profile
+/// that is not in the list: it is the voice's own recording and `settings`, and a script reaches it
+/// with no mark or with `{use Default}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeliveryProfile {
+    /// `prf_` and six hex characters. It never changes, a name does.
+    pub id: String,
+    /// What the person calls it, unique in the voice without regard to case.
+    pub name: String,
+    /// Names it had before, so a script that still uses one keeps reading it. No other profile can
+    /// take one of these, so a script keeps meaning the profile it was written for. At most
+    /// [`MAX_PROFILE_ALIASES`] are kept, the oldest dropped first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// The extra sample this profile clones from (a [`Sample::id`]), or the voice's own recording
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<String>,
+    /// What the person changed from the model's defaults for this profile, as
+    /// [`VoiceProfile::settings`] does for the default profile. It does not build on the default
+    /// profile's: every profile starts from the model.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, f64>,
+}
+
+/// A profile name as it is kept: trimmed, 1 to [`MAX_PROFILE_NAME_CHARS`] characters, no control
+/// characters, none of `{ } \ :` (they belong to the script's marks), and not `Default`.
+pub fn clean_profile_name(text: &str) -> Result<String> {
+    let name = text.trim();
+    let bad = |why: &str| Error::InvalidSetting(format!("A profile name {why}."));
+    if name.is_empty() {
+        return Err(bad("cannot be empty"));
+    }
+    if name.chars().count() > MAX_PROFILE_NAME_CHARS {
+        return Err(bad(&format!(
+            "is at most {MAX_PROFILE_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(|c| c.is_control() || "{}\\:".contains(c)) {
+        return Err(bad("cannot hold a control character or any of { } \\ :"));
+    }
+    if is_default_name(name) {
+        return Err(bad("cannot be Default, which is every voice's own profile"));
+    }
+    Ok(name.to_string())
+}
+
+/// Whether `name` is the default profile's name, without regard to case.
+pub fn is_default_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(DEFAULT_PROFILE_NAME)
+}
+
 /// A stored voice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceProfile {
@@ -177,9 +268,21 @@ pub struct VoiceProfile {
     /// for a voice that was never used, and for voices stored before this existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
+    /// Extra recordings of the voice, for profiles to clone from. Empty for a voice that has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<Sample>,
+    /// The voice's named profiles besides the default one ([`DeliveryProfile`]). Empty for a voice
+    /// that has none, which then has only its default profile, so a voice stored before profiles
+    /// existed reads as it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<DeliveryProfile>,
     /// The profile's folder. Set when the profile is loaded or created.
     #[serde(skip)]
     pub dir: PathBuf,
+    /// Where the recording a model reads is kept, when it is not `dir`: the folder of an extra
+    /// sample, set by [`VoiceProfile::for_profile`]. Never stored.
+    #[serde(skip)]
+    pub audio_dir: Option<PathBuf>,
 }
 
 fn default_model() -> String {
@@ -233,6 +336,200 @@ impl VoiceProfile {
         }
     }
 
+    /// The folder the recording a model reads is in: the voice's own folder, or the folder of an
+    /// extra sample for the voice [`VoiceProfile::for_profile`] gives.
+    pub fn audio_dir(&self) -> &Path {
+        self.audio_dir.as_deref().unwrap_or(&self.dir)
+    }
+
+    /// The folder of the extra sample `id`, whether or not it exists yet.
+    pub fn sample_dir(&self, id: &str) -> PathBuf {
+        self.dir.join("samples").join(id)
+    }
+
+    /// The extra sample with this id.
+    pub fn sample(&self, id: &str) -> Option<&Sample> {
+        self.samples.iter().find(|s| s.id == id)
+    }
+
+    /// Whether a profile clones from the extra sample `id`.
+    pub fn sample_in_use(&self, id: &str) -> bool {
+        self.profiles
+            .iter()
+            .any(|p| p.sample.as_deref() == Some(id))
+    }
+
+    /// The profile a script's `{use name}` means, by its name or a name it had before, without
+    /// regard to case. A current name wins over another profile's earlier one. `Default` is not a
+    /// profile in the list: [`VoiceProfile::for_profile`] answers it.
+    pub fn profile_named(&self, name: &str) -> Option<&DeliveryProfile> {
+        let name = name.trim();
+        self.profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|p| p.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
+            })
+    }
+
+    /// The voice as it is read for the profile a script names: `None` or `Default` is the voice
+    /// itself, and a named profile is the voice with that profile's settings and the sample it
+    /// clones from laid over it (the transcript, clean-up, sample length and sample source of an
+    /// extra sample, and where its recording is kept). Everything else, the model, the words list
+    /// and the consent, is the voice's. Fails with [`Error::DeliveryProfileNotFound`] for a name no
+    /// profile has, or [`Error::SampleNotFound`] when the profile's sample is gone.
+    pub fn for_profile(&self, name: Option<&str>) -> Result<VoiceProfile> {
+        let Some(name) = name.filter(|n| !is_default_name(n)) else {
+            return Ok(self.clone());
+        };
+        let profile = self
+            .profile_named(name)
+            .ok_or_else(|| Error::DeliveryProfileNotFound(echo(name)))?;
+        let mut voice = self.clone();
+        voice.settings = profile.settings.clone();
+        if let Some(id) = profile.sample.as_deref() {
+            let sample = self
+                .sample(id)
+                .ok_or_else(|| Error::SampleNotFound(echo(id)))?;
+            voice.transcript = sample.transcript.clone();
+            voice.cleanup = sample.cleanup;
+            voice.sample_seconds = sample.sample_seconds;
+            voice.sample_source = sample.sample_source;
+            voice.audio_dir = Some(self.sample_dir(id));
+        }
+        Ok(voice)
+    }
+
+    /// Adds a profile called `name` (see [`clean_profile_name`]) that clones from the extra sample
+    /// `sample`, or from the voice's own recording for `None`. Its settings start empty. The name
+    /// must be free among the profiles' names and earlier names, and there are at most
+    /// [`MAX_PROFILES`]. The id is made here. Returns it.
+    pub fn add_profile(&mut self, name: &str, sample: Option<&str>) -> Result<String> {
+        let name = clean_profile_name(name)?;
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(Error::InvalidSetting(format!(
+                "A voice has at most {MAX_PROFILES} profiles besides its default."
+            )));
+        }
+        if self.profile_named(&name).is_some() {
+            return Err(Error::ProfileNameTaken(name));
+        }
+        if let Some(id) = sample
+            && self.sample(id).is_none()
+        {
+            return Err(Error::SampleNotFound(echo(id)));
+        }
+        let id = crate::ids::new_id(crate::ids::PROFILE, |id| {
+            self.profiles.iter().any(|p| p.id == id)
+        });
+        self.profiles.push(DeliveryProfile {
+            id: id.clone(),
+            name,
+            aliases: Vec::new(),
+            sample: sample.map(str::to_string),
+            settings: Default::default(),
+        });
+        Ok(id)
+    }
+
+    /// Renames the profile `id`. The name it had is kept as an earlier name, so a script written
+    /// before the change still reads it, and no other profile can take that name while this one
+    /// exists (removing the profile frees its names). Fails with
+    /// [`Error::DeliveryProfileNotFound`] for an id the voice does not have and
+    /// [`Error::ProfileNameTaken`] when another profile has, or had, the new name.
+    pub fn rename_profile(&mut self, id: &str, new_name: &str) -> Result<()> {
+        let new_name = clean_profile_name(new_name)?;
+        let at = self
+            .profiles
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| Error::DeliveryProfileNotFound(echo(id)))?;
+        // A name another profile has, or had, is taken: a script written for that profile must not
+        // start reading another one. Its own earlier names are free to take back.
+        if self
+            .profile_named(&new_name)
+            .is_some_and(|p| p.id != self.profiles[at].id)
+        {
+            return Err(Error::ProfileNameTaken(new_name));
+        }
+        if self.profiles[at].name == new_name {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut self.profiles[at].name, new_name.clone());
+        let aliases = &mut self.profiles[at].aliases;
+        aliases.retain(|a| !a.eq_ignore_ascii_case(&new_name));
+        if !old.eq_ignore_ascii_case(&new_name)
+            && !aliases.iter().any(|a| a.eq_ignore_ascii_case(&old))
+        {
+            aliases.push(old);
+            if aliases.len() > MAX_PROFILE_ALIASES {
+                aliases.remove(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the profile `id`. Fails with [`Error::DeliveryProfileNotFound`].
+    pub fn remove_profile(&mut self, id: &str) -> Result<()> {
+        let at = self
+            .profiles
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| Error::DeliveryProfileNotFound(echo(id)))?;
+        self.profiles.remove(at);
+        Ok(())
+    }
+
+    /// Checks the profiles and samples as a whole, for a record read from a package or from disk:
+    /// the counts, the ids, the names (valid, and unique without regard to case) and that every
+    /// profile's sample exists.
+    pub fn check_profiles(&self) -> Result<()> {
+        let bad = |what: String| Err(Error::InvalidSetting(what));
+        if self.profiles.len() > MAX_PROFILES {
+            return bad(format!("A voice has at most {MAX_PROFILES} profiles."));
+        }
+        if self.samples.len() > MAX_SAMPLES {
+            return bad(format!("A voice has at most {MAX_SAMPLES} extra samples."));
+        }
+        for (i, s) in self.samples.iter().enumerate() {
+            if !crate::ids::is_kind(&s.id, crate::ids::SAMPLE)
+                || self.samples[..i].iter().any(|o| o.id == s.id)
+            {
+                return bad(format!(
+                    "The sample id {:?} is not valid or is used twice.",
+                    echo(&s.id)
+                ));
+            }
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (i, p) in self.profiles.iter().enumerate() {
+            if !crate::ids::is_kind(&p.id, crate::ids::PROFILE)
+                || self.profiles[..i].iter().any(|o| o.id == p.id)
+            {
+                return bad(format!(
+                    "The profile id {:?} is not valid or is used twice.",
+                    echo(&p.id)
+                ));
+            }
+            let name = clean_profile_name(&p.name)?;
+            if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                return bad(format!("Two profiles are called {:?}.", echo(&name)));
+            }
+            names.push(name);
+            if let Some(id) = p.sample.as_deref()
+                && self.sample(id).is_none()
+            {
+                return bad(format!(
+                    "The profile {:?} uses a sample that is not there.",
+                    echo(&p.name)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Records that a reading started in this voice at `at` (RFC 3339). It rereads the stored
     /// profile and changes only this field, so a setting changed since this copy was loaded is not
     /// written back over. Fails when the voice is gone.
@@ -282,11 +579,11 @@ impl VoiceProfile {
             .and_then(|s| s.to_str())
             .unwrap_or("voice");
         let name = format!("sample-{}ms-{stem}.wav", (seconds * 1000.0).round() as u64);
-        let target = self.dir.join(&name);
+        let target = self.audio_dir().join(&name);
         let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
         let fresh = matches!((modified(&target), modified(&source)), (Ok(t), Ok(s)) if t >= s);
         if !fresh {
-            for entry in fs::read_dir(&self.dir)?.filter_map(|e| e.ok()) {
+            for entry in fs::read_dir(self.audio_dir())?.filter_map(|e| e.ok()) {
                 let other = entry.file_name().to_string_lossy().into_owned();
                 if other.starts_with("sample-") && other.ends_with(".wav") {
                     let _ = fs::remove_file(entry.path());
@@ -294,7 +591,7 @@ impl VoiceProfile {
             }
             let audio = Audio::read_wav(&source)?;
             let keep = ((seconds * audio.sample_rate as f32) as usize).min(audio.samples.len());
-            let part = self.dir.join(format!("{name}.part"));
+            let part = self.audio_dir().join(format!("{name}.part"));
             let trimmed = Audio {
                 samples: audio.samples[..keep].to_vec(),
                 sample_rate: audio.sample_rate,
@@ -306,19 +603,19 @@ impl VoiceProfile {
                 let _ = fs::remove_file(&part);
                 return Err(e);
             }
-            keep_private(&self.dir)?;
+            keep_private(self.audio_dir())?;
         }
         Ok(target)
     }
 
     /// The reference recording, as it was made.
     pub fn reference_path(&self) -> PathBuf {
-        self.dir.join("reference.wav")
+        self.audio_dir().join("reference.wav")
     }
 
     /// The cleaned copy. It exists once a clean-up was applied, also while cleaning is off.
     pub fn clean_path(&self) -> PathBuf {
-        self.dir.join("clean.wav")
+        self.audio_dir().join("clean.wav")
     }
 
     /// The recording a speech model reads the voice from: the cleaned copy when cleaning is on and
@@ -425,7 +722,10 @@ mod tests {
             sample_source: Default::default(),
             words: Vec::new(),
             last_used_at: None,
+            samples: Vec::new(),
+            profiles: Vec::new(),
             dir: dir.to_path_buf(),
+            audio_dir: None,
         }
     }
 
@@ -563,6 +863,225 @@ mod tests {
             engine: Engine::Rnnoise,
         });
         assert_eq!(v.voice_path(), v.reference_path());
+    }
+
+    fn with_sample(v: &mut VoiceProfile) -> String {
+        let id = crate::ids::new_id(crate::ids::SAMPLE, |_| false);
+        v.samples.push(Sample {
+            id: id.clone(),
+            transcript: Some("Other.".into()),
+            sample_seconds: Some(3.0),
+            ..Sample::default()
+        });
+        id
+    }
+
+    #[test]
+    fn a_voice_with_no_profiles_is_stored_and_read_as_it_always_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v = voice(tmp.path());
+        write_profile(&v).unwrap();
+        let text = fs::read_to_string(tmp.path().join("profile.json")).unwrap();
+        assert!(
+            !text.contains("profiles") && !text.contains("samples"),
+            "{text}"
+        );
+        // A file with neither field, as every voice stored before profiles was.
+        let read: VoiceProfile = serde_json::from_str(&text).unwrap();
+        assert!(read.profiles.is_empty() && read.samples.is_empty());
+        let same = v.for_profile(None).unwrap();
+        assert_eq!(same, v);
+        assert_eq!(v.for_profile(Some("default")).unwrap(), v);
+    }
+
+    #[test]
+    fn profiles_are_added_found_by_name_and_refuse_a_taken_or_bad_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        let id = v.add_profile("  Angry ", None).unwrap();
+        assert!(crate::ids::is_kind(&id, crate::ids::PROFILE));
+        assert_eq!(v.profile_named("angry").unwrap().id, id);
+        assert!(matches!(
+            v.add_profile("ANGRY", None),
+            Err(Error::ProfileNameTaken(_))
+        ));
+        for bad in [
+            "", "   ", "Default", "default", "a{b", "a}b", "a\\b", "a:b", "a\nb",
+        ] {
+            assert!(
+                matches!(v.add_profile(bad, None), Err(Error::InvalidSetting(_))),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            v.add_profile(&"x".repeat(MAX_PROFILE_NAME_CHARS + 1), None)
+                .is_err()
+        );
+        assert!(matches!(
+            v.add_profile("Sad", Some("smp_000000")),
+            Err(Error::SampleNotFound(_))
+        ));
+        v.check_profiles().unwrap();
+    }
+
+    #[test]
+    fn a_voice_has_at_most_so_many_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        for i in 0..MAX_PROFILES {
+            v.add_profile(&format!("P{i}"), None).unwrap();
+        }
+        assert!(v.add_profile("One more", None).is_err());
+    }
+
+    #[test]
+    fn a_renamed_profile_still_answers_to_its_old_name_until_another_takes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        let id = v.add_profile("Dramatic", None).unwrap();
+        v.rename_profile(&id, "Intense").unwrap();
+        assert_eq!(v.profile_named("Dramatic").unwrap().id, id);
+        assert_eq!(v.profile_named("intense").unwrap().id, id);
+        // No other profile can take the old name while the renamed one exists, by add or rename.
+        let other = v.add_profile("Quiet", None).unwrap();
+        assert!(matches!(
+            v.add_profile("Dramatic", None),
+            Err(Error::ProfileNameTaken(_))
+        ));
+        assert!(matches!(
+            v.rename_profile(&other, "Dramatic"),
+            Err(Error::ProfileNameTaken(_))
+        ));
+        // The renamed one can take its old name back, and then it is current again.
+        v.rename_profile(&id, "Dramatic").unwrap();
+        assert!(v.profiles.iter().find(|p| p.id == id).unwrap().aliases == ["Intense"]);
+        v.remove_profile(&id).unwrap();
+        assert!(v.profile_named("Dramatic").is_none());
+        let again = v.add_profile("Dramatic", None).unwrap();
+        assert_eq!(v.profile_named("Dramatic").unwrap().id, again);
+        // A rename to a name that is another profile's current name is refused.
+        assert!(matches!(
+            v.rename_profile(&again, "quiet"),
+            Err(Error::ProfileNameTaken(_))
+        ));
+        assert!(matches!(
+            v.rename_profile("prf_ffffff", "X"),
+            Err(Error::DeliveryProfileNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_profile_that_was_removed_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        let id = v.add_profile("Angry", None).unwrap();
+        v.remove_profile(&id).unwrap();
+        assert!(matches!(
+            v.for_profile(Some("Angry")),
+            Err(Error::DeliveryProfileNotFound(_))
+        ));
+        assert!(matches!(
+            v.remove_profile(&id),
+            Err(Error::DeliveryProfileNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_profile_is_read_with_its_own_settings_and_the_sample_it_clones_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        v.settings.insert("temperature".into(), 0.5);
+        v.transcript = Some("Own.".into());
+        let sample = with_sample(&mut v);
+        let same = v.add_profile("Same sample", None).unwrap();
+        let other = v.add_profile("Other sample", Some(&sample)).unwrap();
+        v.profiles
+            .iter_mut()
+            .find(|p| p.id == same)
+            .unwrap()
+            .settings
+            .insert("temperature".into(), 1.2);
+        // The same sample: the voice's recording, the profile's own settings, not the default's.
+        let a = v.for_profile(Some("Same sample")).unwrap();
+        assert_eq!(a.settings["temperature"], 1.2);
+        assert_eq!(a.reference_path(), v.reference_path());
+        assert_eq!(a.transcript.as_deref(), Some("Own."));
+        // Another sample: its folder, transcript and length; the voice's own folder stays.
+        let b = v.for_profile(Some("other sample")).unwrap();
+        assert!(b.settings.is_empty());
+        assert_eq!(
+            b.reference_path(),
+            tmp.path()
+                .join("samples")
+                .join(&sample)
+                .join("reference.wav")
+        );
+        assert_eq!(b.transcript.as_deref(), Some("Other."));
+        assert_eq!(b.sample_seconds, Some(3.0));
+        assert_eq!(b.dir, v.dir);
+        assert_eq!(
+            (b.name.as_str(), b.model.as_str()),
+            (v.name.as_str(), v.model.as_str())
+        );
+        // The default profile is still the voice itself.
+        assert_eq!(v.for_profile(None).unwrap().settings["temperature"], 0.5);
+        assert!(v.sample_in_use(&sample) && !v.sample_in_use("smp_ffffff"));
+        let _ = other;
+    }
+
+    #[test]
+    fn an_extra_samples_trimmed_copy_is_kept_in_its_own_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        let sample = with_sample(&mut v);
+        v.add_profile("Other", Some(&sample)).unwrap();
+        let dir = v.sample_dir(&sample);
+        fs::create_dir_all(&dir).unwrap();
+        Audio {
+            samples: vec![0.1; 8_000 * 10],
+            sample_rate: 8_000,
+        }
+        .write_wav(dir.join("reference.wav"))
+        .unwrap();
+        let read = v.for_profile(Some("Other")).unwrap();
+        let file = read.sample_file().unwrap();
+        assert_eq!(file.parent().unwrap(), dir);
+        assert_eq!(Audio::read_wav(&file).unwrap().samples.len(), 3 * 8_000);
+        assert!(!tmp.path().join(file.file_name().unwrap()).exists());
+    }
+
+    #[test]
+    fn a_stored_voice_with_profiles_round_trips_and_checks_as_a_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        let sample = with_sample(&mut v);
+        let id = v.add_profile("Angry", Some(&sample)).unwrap();
+        v.rename_profile(&id, "Furious").unwrap();
+        write_profile(&v).unwrap();
+        let back = read_profile(tmp.path()).unwrap();
+        assert_eq!(back.profiles, v.profiles);
+        assert_eq!(back.samples, v.samples);
+        back.check_profiles().unwrap();
+        let mut bad = back.clone();
+        bad.profiles[0].sample = Some("smp_ffffff".into());
+        assert!(bad.check_profiles().is_err());
+        let mut twice = back.clone();
+        twice.profiles.push(DeliveryProfile {
+            id: "prf_aaaaaa".into(),
+            name: "FURIOUS".into(),
+            ..DeliveryProfile::default()
+        });
+        assert!(twice.check_profiles().is_err());
+    }
+
+    #[test]
+    fn a_voice_has_at_most_so_many_extra_samples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        for _ in 0..=MAX_SAMPLES {
+            with_sample(&mut v);
+        }
+        assert!(v.check_profiles().is_err());
     }
 
     #[test]

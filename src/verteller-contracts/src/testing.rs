@@ -388,6 +388,9 @@ impl Host for FakeHost {
                 sample_source: v.sample_source,
                 words: v.words.clone(),
                 last_used_at: None,
+                samples: v.samples.iter().map(|s| s.sample.clone()).collect(),
+                profiles: v.profiles.clone(),
+                audio_dir: None,
             };
             shown.push(Self::show(&profile));
             locked(&self.voices).push(profile);
@@ -432,6 +435,8 @@ mod tests {
             consent: consent(),
             reference: PathBuf::from("reference.wav"),
             cleaned: None,
+            samples: Vec::new(),
+            profiles: Vec::new(),
         }
     }
 

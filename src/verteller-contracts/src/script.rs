@@ -3,6 +3,11 @@
 //!
 //! A pause marker is `{pause 1.5s}` or `{pause 400ms}`. It is never spoken: it becomes silence in
 //! the saved file at the point where it stands.
+//!
+//! A profile mark is `{use Angry}` before some text and `{/use}` after it. The text between them is
+//! read in that profile of the voice (see [`crate::DeliveryProfile`]), and the marks are never
+//! spoken. A mark covers only what is between them: text after `{/use}` is read in the default
+//! profile again, and marks do not nest. `{use Default}` names the default profile.
 
 use crate::{Error, Result};
 
@@ -25,6 +30,10 @@ pub struct Segment {
     /// Silence the script asked for after this piece with pause markers. It comes on top of the
     /// sentence or paragraph pause, and after the last piece it is silence at the end of the file.
     pub pause_after_ms: u32,
+    /// The profile the piece is read in, by the name the script gave it in `{use Name}`, or `None`
+    /// for the default profile. A piece never holds text of two profiles: a mark ends the piece
+    /// before it, as a pause marker does. The app finds the profile by this name.
+    pub profile: Option<String>,
 }
 
 /// Splits `script` into segments of at most `max_chars` characters where it can.
@@ -40,6 +49,11 @@ pub struct Segment {
 /// [`Error::InvalidScript`], as it is when one marker is over [`MAX_PAUSE_MARKER_MS`] or all of
 /// them together are over [`MAX_PAUSE_MARKERS_TOTAL_MS`].
 ///
+/// A `{use Name}` mark ends the segment before it too, and every segment up to its `{/use}` gets
+/// [`Segment::profile`] `Name`. A mark may stand across paragraphs. A `{use}` inside another one,
+/// a `{/use}` with no `{use}` before it and a `{use}` never closed refuse the script with
+/// [`Error::InvalidScript`], with the line.
+///
 /// A full stop after an abbreviation such as "Dr." counts as a sentence end. That only matters when
 /// it lands on a segment boundary, and the cost is a short pause.
 pub fn split_script(script: &str, max_chars: usize) -> Result<Vec<Segment>> {
@@ -50,6 +64,10 @@ pub fn split_script(script: &str, max_chars: usize) -> Result<Vec<Segment>> {
     let mut total = 0u32;
     // The line the next paragraph starts on, kept as a running count so a long script is read once.
     let mut line = 1;
+    // The profile of the mark that is open (`None` is the default profile) and the line it opened
+    // on. A mark may run over a blank line, so this outlives a paragraph.
+    let mut profile: Option<String> = None;
+    let mut open_at: Option<usize> = None;
     for paragraph in script.split("\n\n") {
         let starts_on = line;
         line += paragraph.matches('\n').count() + 2;
@@ -58,8 +76,31 @@ pub fn split_script(script: &str, max_chars: usize) -> Result<Vec<Segment>> {
         for item in items(paragraph, starts_on)? {
             match item {
                 Item::Text(text) => run.push_str(&text),
+                Item::Use(name, at) => {
+                    if let Some(first_at) = open_at {
+                        return Err(Error::InvalidScript(format!(
+                            "Line {at}: a {{use}} mark starts inside the one from line {first_at}. \
+                             Close that one with {{/use}} first: marks do not nest. {HOW_TO_WRITE}"
+                        )));
+                    }
+                    pack(&run, max_chars, &mut out, profile.as_deref());
+                    run.clear();
+                    profile = name;
+                    open_at = Some(at);
+                }
+                Item::EndUse(at) => {
+                    if open_at.is_none() {
+                        return Err(Error::InvalidScript(format!(
+                            "Line {at}: {{/use}} has no {{use Name}} before it. {HOW_TO_WRITE}"
+                        )));
+                    }
+                    pack(&run, max_chars, &mut out, profile.as_deref());
+                    run.clear();
+                    profile = None;
+                    open_at = None;
+                }
                 Item::Pause(ms) => {
-                    pack(&run, max_chars, &mut out);
+                    pack(&run, max_chars, &mut out, profile.as_deref());
                     run.clear();
                     total = total.saturating_add(ms);
                     if total > MAX_PAUSE_MARKERS_TOTAL_MS {
@@ -76,10 +117,15 @@ pub fn split_script(script: &str, max_chars: usize) -> Result<Vec<Segment>> {
                 }
             }
         }
-        pack(&run, max_chars, &mut out);
+        pack(&run, max_chars, &mut out, profile.as_deref());
         if out.len() > first {
             out.last_mut().expect("just pushed").ends_paragraph = true;
         }
+    }
+    if let Some(at) = open_at {
+        return Err(Error::InvalidScript(format!(
+            "Line {at}: this {{use}} mark is never closed. Close it with {{/use}}. {HOW_TO_WRITE}"
+        )));
     }
     if let Some(first) = out.first_mut() {
         first.pause_before_ms = lead;
@@ -87,14 +133,26 @@ pub fn split_script(script: &str, max_chars: usize) -> Result<Vec<Segment>> {
     Ok(out)
 }
 
-/// What a paragraph is made of: text and pause markers.
+/// What a paragraph is made of: text, pause markers and profile marks.
 enum Item {
     Text(String),
     Pause(u32),
+    /// `{use Name}` on this line. `None` is `{use Default}`.
+    Use(Option<String>, usize),
+    /// `{/use}` on this line.
+    EndUse(usize),
 }
 
-const HOW_TO_WRITE: &str = "Write a pause as {pause 1.5s} or {pause 400ms}. To say a brace aloud, \
-                            put a backslash in front of it: \\{.";
+/// What a marker in braces means.
+enum Marker {
+    Pause(u32),
+    Use(Option<String>),
+    EndUse,
+}
+
+const HOW_TO_WRITE: &str = "Write a pause as {pause 1.5s} or {pause 400ms}, and a profile as \
+                            {use Angry} before the text and {/use} after it. To say a brace \
+                            aloud, put a backslash in front of it: \\{.";
 
 /// Reads the pause markers out of one paragraph. `line` is the line the paragraph starts on, for
 /// the messages.
@@ -119,13 +177,15 @@ fn items(paragraph: &str, mut line: usize) -> Result<Vec<Item>> {
                 )));
             };
             let marker = &here[..=end];
-            let ms = marker_ms(marker).map_err(|why| {
+            let read = read_marker(marker).map_err(|why| {
                 Error::InvalidScript(format!(
                     "Line {line}: {} {why} {HOW_TO_WRITE}",
                     shown(marker)
                 ))
             })?;
-            if ms > MAX_PAUSE_MARKER_MS {
+            if let Marker::Pause(ms) = read
+                && ms > MAX_PAUSE_MARKER_MS
+            {
                 return Err(Error::InvalidScript(format!(
                     "Line {line}: {} asks for more than the {} one pause can be.",
                     shown(marker),
@@ -135,7 +195,11 @@ fn items(paragraph: &str, mut line: usize) -> Result<Vec<Item>> {
             if !text.is_empty() {
                 out.push(Item::Text(std::mem::take(&mut text)));
             }
-            out.push(Item::Pause(ms));
+            out.push(match read {
+                Marker::Pause(ms) => Item::Pause(ms),
+                Marker::Use(name) => Item::Use(name, line),
+                Marker::EndUse => Item::EndUse(line),
+            });
             line += marker.matches('\n').count();
             rest = &here[end + 1..];
         }
@@ -156,6 +220,40 @@ fn shown(marker: &str) -> String {
     } else {
         format!("\"{flat}\"")
     }
+}
+
+/// What a marker such as `{pause 1s}`, `{use Angry}` or `{/use}` means. The error is the end of a
+/// sentence that says what is wrong with the marker.
+fn read_marker(marker: &str) -> std::result::Result<Marker, String> {
+    let inner = marker[1..marker.len() - 1].trim();
+    let (word, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
+    if word.eq_ignore_ascii_case("pause") {
+        return marker_ms(marker).map(Marker::Pause).map_err(String::from);
+    }
+    if word.eq_ignore_ascii_case("/use") {
+        return if rest.trim().is_empty() {
+            Ok(Marker::EndUse)
+        } else {
+            Err("takes nothing after /use.".into())
+        };
+    }
+    if word.eq_ignore_ascii_case("use") {
+        // The name as one line of single spaces, so `{use  Soft   voice }` is `Soft voice`.
+        let name = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            return Err(
+                "needs the name of a profile after the word use, such as {use Angry}.".into(),
+            );
+        }
+        if crate::is_default_name(&name) {
+            return Ok(Marker::Use(None));
+        }
+        return match crate::clean_profile_name(&name) {
+            Ok(name) => Ok(Marker::Use(Some(name))),
+            Err(e) => Err(format!("is not a profile name: {e}")),
+        };
+    }
+    Err("is not a pause marker or a profile mark.".into())
 }
 
 /// The milliseconds a marker such as `{pause 1.5s}` asks for. The error is the end of a sentence
@@ -222,7 +320,7 @@ fn describe_ms(ms: u32) -> String {
 }
 
 /// Cuts one run of text (no markers in it) into segments and adds them to `out`.
-fn pack(text: &str, max_chars: usize, out: &mut Vec<Segment>) {
+fn pack(text: &str, max_chars: usize, out: &mut Vec<Segment>, profile: Option<&str>) {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
         return;
@@ -233,7 +331,7 @@ fn pack(text: &str, max_chars: usize, out: &mut Vec<Segment>) {
             if !current.is_empty()
                 && current.chars().count() + 1 + piece.chars().count() > max_chars
             {
-                out.push(segment(std::mem::take(&mut current)));
+                out.push(segment(std::mem::take(&mut current), profile));
             }
             if !current.is_empty() {
                 current.push(' ');
@@ -242,16 +340,17 @@ fn pack(text: &str, max_chars: usize, out: &mut Vec<Segment>) {
         }
     }
     if !current.is_empty() {
-        out.push(segment(current));
+        out.push(segment(current, profile));
     }
 }
 
-fn segment(text: String) -> Segment {
+fn segment(text: String, profile: Option<&str>) -> Segment {
     Segment {
         text,
         ends_paragraph: false,
         pause_before_ms: 0,
         pause_after_ms: 0,
+        profile: profile.map(str::to_string),
     }
 }
 
@@ -311,6 +410,97 @@ mod tests {
             Err(Error::InvalidScript(m)) => m,
             other => panic!("expected a refused script, got {other:?}"),
         }
+    }
+
+    fn profiles(segments: &[Segment]) -> Vec<Option<&str>> {
+        segments.iter().map(|s| s.profile.as_deref()).collect()
+    }
+
+    #[test]
+    fn a_script_with_no_marks_reads_in_the_default_profile() {
+        let s = split("One. Two.", 300);
+        assert_eq!(profiles(&s), [None]);
+    }
+
+    #[test]
+    fn a_mark_covers_only_what_is_between_its_two_ends() {
+        let s = split("Before. {use Angry}You did what?{/use} After.", 300);
+        assert_eq!(texts(&s), ["Before.", "You did what?", "After."]);
+        assert_eq!(profiles(&s), [None, Some("Angry"), None]);
+    }
+
+    #[test]
+    fn the_mark_is_not_spoken_and_does_not_count_toward_the_part_length() {
+        let s = split("{use Soft voice}abcdefghij{/use}", 10);
+        assert_eq!(texts(&s), ["abcdefghij"]);
+        assert_eq!(profiles(&s), [Some("Soft voice")]);
+    }
+
+    #[test]
+    fn a_mark_ends_the_part_before_it_even_in_the_middle_of_a_sentence() {
+        let s = split("He said {use Angry}no{/use} and left.", 300);
+        assert_eq!(texts(&s), ["He said", "no", "and left."]);
+        assert_eq!(profiles(&s), [None, Some("Angry"), None]);
+    }
+
+    #[test]
+    fn a_long_mark_is_cut_like_any_text_and_every_piece_keeps_the_profile() {
+        let s = split("{use Angry}One two. Three four. Five six.{/use}", 12);
+        assert_eq!(texts(&s), ["One two.", "Three four.", "Five six."]);
+        assert!(profiles(&s).iter().all(|p| *p == Some("Angry")));
+    }
+
+    #[test]
+    fn a_mark_may_run_over_a_blank_line_and_the_paragraphs_still_end() {
+        let s = split("{use Angry}One.\n\nTwo.{/use}\n\nThree.", 300);
+        assert_eq!(texts(&s), ["One.", "Two.", "Three."]);
+        assert_eq!(profiles(&s), [Some("Angry"), Some("Angry"), None]);
+        assert!(s.iter().all(|p| p.ends_paragraph));
+    }
+
+    #[test]
+    fn use_default_names_the_default_profile_and_the_words_are_not_case_sensitive() {
+        let s = split("{USE default}One.{/Use} {use  angry }Two.{/use}", 300);
+        assert_eq!(profiles(&s), [None, Some("angry")]);
+    }
+
+    #[test]
+    fn a_pause_marker_inside_a_mark_keeps_its_place_and_the_profile() {
+        let s = split("{use Angry}One. {pause 1s} Two.{/use}", 300);
+        assert_eq!(texts(&s), ["One.", "Two."]);
+        assert_eq!(profiles(&s), [Some("Angry"), Some("Angry")]);
+        assert_eq!(s[0].pause_after_ms, 1000);
+    }
+
+    #[test]
+    fn an_escaped_brace_is_still_spoken() {
+        let s = split("\\{use Angry} is spoken.", 300);
+        assert_eq!(texts(&s), ["{use Angry} is spoken."]);
+        assert_eq!(profiles(&s), [None]);
+    }
+
+    #[test]
+    fn marks_that_do_not_close_or_nest_or_start_are_refused_with_their_line() {
+        let m = refused("One.\n\n{use Angry}Two.");
+        assert!(
+            m.starts_with("Line 3:") && m.contains("never closed"),
+            "{m}"
+        );
+        let m = refused("{use A}One.\n{use B}Two.{/use}{/use}");
+        assert!(m.starts_with("Line 2:") && m.contains("do not nest"), "{m}");
+        let m = refused("One.\n{/use}");
+        assert!(
+            m.starts_with("Line 2:") && m.contains("no {use Name}"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn a_mark_with_no_name_or_a_bad_one_is_refused() {
+        assert!(refused("{use}One.{/use}").contains("needs the name of a profile"));
+        assert!(refused("{use A:B}One.{/use}").contains("is not a profile name"));
+        assert!(refused("{/use now}").contains("takes nothing after /use"));
+        assert!(refused("{shout}").contains("is not a pause marker or a profile mark"));
     }
 
     #[test]

@@ -55,15 +55,17 @@ pub use entitlements::{Edition, Entitlements, Feature, FreeEntitlements, Tier};
 pub use error::{Error, MAX_ECHO_CHARS, Result, echo};
 pub use events::{EventSink, EventSinkExt};
 pub use extensions::{Addons, Extensions};
-pub use host::{Host, VoiceImport, WriteGuard};
+pub use host::{Host, SampleImport, VoiceImport, WriteGuard};
 pub use jobs::{Job, JobService, JobServiceError, now_rfc3339, safe_file_stem};
 pub use models::ModelInfo;
 pub use music::{MakeMusic, Music, MusicError, MusicModelInfo, MusicRequest};
 pub use script::{MAX_PAUSE_MARKER_MS, MAX_PAUSE_MARKERS_TOTAL_MS, Segment, split_script};
 pub use transcribe::{Transcribe, TranscribeError};
 pub use voice::{
-    Consent, Engine, MAX_DISPLAY_NAME_CHARS, MAX_TRANSCRIPT_CHARS, MAX_WORD_CHARS, MAX_WORDS,
-    SampleSource, VoiceCleanup, VoiceProfile, Word, keep_private, read_profile, write_profile,
+    Consent, DEFAULT_PROFILE_NAME, DeliveryProfile, Engine, MAX_DISPLAY_NAME_CHARS,
+    MAX_PROFILE_ALIASES, MAX_PROFILE_NAME_CHARS, MAX_PROFILES, MAX_SAMPLES, MAX_TRANSCRIPT_CHARS,
+    MAX_WORD_CHARS, MAX_WORDS, Sample, SampleSource, VoiceCleanup, VoiceProfile, Word,
+    clean_profile_name, is_default_name, keep_private, read_profile, write_profile,
 };
 
 /// The model a voice has when nothing else was chosen, and the one every voice stored without a
