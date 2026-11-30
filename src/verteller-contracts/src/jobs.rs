@@ -388,6 +388,10 @@ pub enum JobServiceError {
     /// sentence for the person.
     #[error("{0}")]
     InvalidScript(String),
+    /// `400 profile_not_found`: a `{use Name}` mark names a profile the voice does not have. The
+    /// text is the sentence for the person, with the line.
+    #[error("{0}")]
+    ProfileNotFound(String),
     /// `400 script_too_large`: too many parts, or too much silence. The text is the sentence for
     /// the person.
     #[error("{0}")]
