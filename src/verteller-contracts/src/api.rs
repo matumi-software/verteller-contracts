@@ -307,6 +307,7 @@ impl From<crate::Error> for ApiError {
                 Self::new(StatusCode::NOT_FOUND, "profile_not_found", detail)
             }
             E::ProfileNameTaken(_) => Self::new(StatusCode::CONFLICT, "profile_exists", detail),
+            E::SampleInUse(_) => Self::new(StatusCode::CONFLICT, "sample_in_use", detail),
             E::SampleNotFound(_) => Self::new(StatusCode::NOT_FOUND, "sample_not_found", detail),
             E::Cancelled => Self::new(StatusCode::CONFLICT, "job_cancelled", detail),
             E::OutOfMemory(_) => {

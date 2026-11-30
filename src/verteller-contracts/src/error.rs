@@ -25,6 +25,9 @@ pub enum Error {
     /// Another profile of the voice already has this name, or had it before.
     #[error("this voice already has a profile called {0:?}")]
     ProfileNameTaken(String),
+    /// An extra sample cannot be removed while a profile reads from it.
+    #[error("a profile of this voice still reads from sample {0:?}: change or remove it first")]
+    SampleInUse(String),
     /// A profile uses an extra sample the voice does not have.
     #[error("this voice has no sample {0:?}")]
     SampleNotFound(String),
