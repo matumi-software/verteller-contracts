@@ -63,9 +63,10 @@ pub use script::{MAX_PAUSE_MARKER_MS, MAX_PAUSE_MARKERS_TOTAL_MS, Segment, split
 pub use transcribe::{Transcribe, TranscribeError};
 pub use voice::{
     Consent, DEFAULT_PROFILE_NAME, DeliveryProfile, Engine, MAX_DISPLAY_NAME_CHARS,
-    MAX_PROFILE_ALIASES, MAX_PROFILE_NAME_CHARS, MAX_PROFILES, MAX_SAMPLES, MAX_TRANSCRIPT_CHARS,
-    MAX_WORD_CHARS, MAX_WORDS, Sample, SampleSource, VoiceCleanup, VoiceProfile, Word,
-    clean_profile_name, is_default_name, keep_private, read_profile, write_profile,
+    MAX_PROFILE_ALIASES, MAX_PROFILE_NAME_CHARS, MAX_PROFILES, MAX_SAMPLE_NAME_CHARS, MAX_SAMPLES,
+    MAX_TRANSCRIPT_CHARS, MAX_WORD_CHARS, MAX_WORDS, ORIGINAL_SAMPLE_NAME, Sample, SampleSource,
+    VoiceCleanup, VoiceProfile, Word, clean_profile_name, clean_sample_name, is_default_name,
+    keep_private, read_profile, write_profile,
 };
 
 /// The model a voice has when nothing else was chosen, and the one every voice stored without a

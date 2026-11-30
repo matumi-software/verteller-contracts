@@ -143,6 +143,13 @@ pub const MAX_SAMPLES: usize = 8;
 /// The longest profile name, in characters.
 pub const MAX_PROFILE_NAME_CHARS: usize = 40;
 
+/// What the voice's own recording is called wherever recordings are listed. No extra recording may
+/// take the name.
+pub const ORIGINAL_SAMPLE_NAME: &str = "Original recording";
+
+/// The longest recording name, in characters.
+pub const MAX_SAMPLE_NAME_CHARS: usize = 40;
+
 /// The most earlier names a profile remembers, so a script written before a rename still reads.
 pub const MAX_PROFILE_ALIASES: usize = 10;
 
@@ -154,6 +161,10 @@ pub const MAX_PROFILE_ALIASES: usize = 10;
 pub struct Sample {
     /// `smp_` and six hex characters. It never changes.
     pub id: String,
+    /// What the person calls this recording, such as `Whispered take`: unique in the voice without
+    /// regard to case (see [`clean_sample_name`]). The profiles' "reads from" choice shows it.
+    #[serde(default)]
+    pub name: String,
     /// What this recording says, when it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
@@ -219,6 +230,35 @@ pub fn clean_profile_name(text: &str) -> Result<String> {
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" "))
+}
+
+/// A recording name as it is kept: trimmed, runs of spaces made one, 1 to [`MAX_SAMPLE_NAME_CHARS`]
+/// characters, no control characters, and not [`ORIGINAL_SAMPLE_NAME`].
+pub fn clean_sample_name(text: &str) -> Result<String> {
+    let name = text.trim();
+    let bad = |why: &str| Error::InvalidSetting(format!("A recording name {why}."));
+    if name.is_empty() {
+        return Err(bad("cannot be empty"));
+    }
+    if name.chars().count() > MAX_SAMPLE_NAME_CHARS {
+        return Err(bad(&format!(
+            "is at most {MAX_SAMPLE_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(bad("cannot hold a control character"));
+    }
+    let name = name
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if name.eq_ignore_ascii_case(ORIGINAL_SAMPLE_NAME) {
+        return Err(bad(
+            "cannot be Original recording, which is the voice's own",
+        ));
+    }
+    Ok(name)
 }
 
 /// Whether `name` is the default profile's name, without regard to case.
@@ -355,6 +395,22 @@ impl VoiceProfile {
     /// The extra sample with this id.
     pub fn sample(&self, id: &str) -> Option<&Sample> {
         self.samples.iter().find(|s| s.id == id)
+    }
+
+    /// The extra sample called `name`, without regard to case.
+    pub fn sample_named(&self, name: &str) -> Option<&Sample> {
+        let name = name.trim();
+        self.samples
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether another extra sample than `except` (an id) already has this name. `name` is a name
+    /// as [`clean_sample_name`] keeps it.
+    pub fn sample_name_taken(&self, name: &str, except: Option<&str>) -> bool {
+        self.samples
+            .iter()
+            .any(|s| Some(s.id.as_str()) != except && s.name.eq_ignore_ascii_case(name))
     }
 
     /// Whether a profile clones from the extra sample `id`.
@@ -506,6 +562,13 @@ impl VoiceProfile {
                     "The sample id {:?} is not valid or is used twice.",
                     echo(&s.id)
                 ));
+            }
+            let name = clean_sample_name(&s.name)?;
+            if self.samples[..i]
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(&name))
+            {
+                return bad(format!("Two recordings are called {:?}.", echo(&name)));
             }
         }
         let mut names: Vec<String> = Vec::new();
@@ -874,11 +937,43 @@ mod tests {
         let id = crate::ids::new_id(crate::ids::SAMPLE, |_| false);
         v.samples.push(Sample {
             id: id.clone(),
+            name: "Other take".into(),
             transcript: Some("Other.".into()),
             sample_seconds: Some(3.0),
             ..Sample::default()
         });
         id
+    }
+
+    #[test]
+    fn recording_names_are_cleaned_found_without_case_and_must_be_unique_as_a_whole() {
+        assert_eq!(
+            clean_sample_name("  Whispered   take ").unwrap(),
+            "Whispered take"
+        );
+        for bad in ["", "  ", "original RECORDING", "a\nb"] {
+            assert!(
+                matches!(clean_sample_name(bad), Err(Error::InvalidSetting(_))),
+                "{bad:?}"
+            );
+        }
+        assert!(clean_sample_name(&"x".repeat(MAX_SAMPLE_NAME_CHARS + 1)).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut v = voice(tmp.path());
+        with_sample(&mut v);
+        assert!(v.sample_named("OTHER take").is_some());
+        assert!(v.sample_name_taken("other TAKE", None));
+        let id = v.samples[0].id.clone();
+        assert!(!v.sample_name_taken("other take", Some(&id)));
+        v.check_profiles().unwrap();
+        // A second recording with the same name, or none, is refused as a whole.
+        let mut twin = v.clone();
+        let mut again = twin.samples[0].clone();
+        again.id = crate::ids::new_id(crate::ids::SAMPLE, |i| i == id);
+        twin.samples.push(again);
+        assert!(twin.check_profiles().is_err());
+        v.samples[0].name = String::new();
+        assert!(v.check_profiles().is_err());
     }
 
     #[test]
