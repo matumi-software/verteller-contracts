@@ -332,6 +332,7 @@ impl From<JobServiceError> for ApiError {
             JobServiceError::ModelNotReady => (StatusCode::CONFLICT, "model_not_ready"),
             JobServiceError::ScriptEmpty => (StatusCode::BAD_REQUEST, "script_empty"),
             JobServiceError::InvalidScript(_) => (StatusCode::BAD_REQUEST, "invalid_script"),
+            JobServiceError::ProfileNotFound(_) => (StatusCode::BAD_REQUEST, "profile_not_found"),
             JobServiceError::ScriptTooLarge(_) => (StatusCode::BAD_REQUEST, "script_too_large"),
             JobServiceError::NeedsPro(_) => (StatusCode::PAYMENT_REQUIRED, "needs_pro"),
             JobServiceError::InvalidPause(_) => (StatusCode::BAD_REQUEST, "invalid_pause"),
