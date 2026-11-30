@@ -60,6 +60,23 @@ pub struct VoiceImport {
     pub reference: PathBuf,
     /// The cleaned copy, a WAV file, when there is one.
     pub cleaned: Option<PathBuf>,
+    /// The voice's extra samples, with their recordings. The ids are the package's: the app keeps
+    /// them when it can, so `profiles` still point at them, and checks the whole with
+    /// [`crate::VoiceProfile::check_profiles`].
+    pub samples: Vec<SampleImport>,
+    /// The voice's named profiles besides the default one.
+    pub profiles: Vec<crate::DeliveryProfile>,
+}
+
+/// An extra sample of a voice being imported.
+#[derive(Debug, Clone)]
+pub struct SampleImport {
+    /// The sample's record: its id, transcript, clean-up, length and source.
+    pub sample: crate::Sample,
+    /// The recording, a WAV file.
+    pub reference: PathBuf,
+    /// The cleaned copy, a WAV file, when there is one.
+    pub cleaned: Option<PathBuf>,
 }
 
 /// What the app gives a Pro feature. Implemented by the app over its state, and by

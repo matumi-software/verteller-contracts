@@ -18,6 +18,16 @@ pub enum Error {
     /// No profile with this name is stored.
     #[error("profile {0:?} not found")]
     ProfileNotFound(String),
+    /// The voice has no profile with this name or id (a script's `{use Name}`, or a profile that was
+    /// removed). Not [`Error::ProfileNotFound`], which is a whole voice.
+    #[error("this voice has no profile called {0:?}")]
+    DeliveryProfileNotFound(String),
+    /// Another profile of the voice already has this name, or had it before.
+    #[error("this voice already has a profile called {0:?}")]
+    ProfileNameTaken(String),
+    /// A profile uses an extra sample the voice does not have.
+    #[error("this voice has no sample {0:?}")]
+    SampleNotFound(String),
     /// A draft was saved or looked at for a voice that has none.
     #[error("voice {0:?} has no draft")]
     NoDraft(String),

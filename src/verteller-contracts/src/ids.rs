@@ -23,6 +23,11 @@ pub const PERSON: &str = "usr";
 /// unique inside it only, and are made by the editor.
 pub const PROJECT: &str = "prj";
 
+/// A profile of a voice (a named way of reading it). Unique inside its voice only.
+pub const PROFILE: &str = "prf";
+/// An extra sample (recording) of a voice. Unique inside its voice only.
+pub const SAMPLE: &str = "smp";
+
 /// The hex characters after the prefix.
 pub const SUFFIX_CHARS: usize = 6;
 
