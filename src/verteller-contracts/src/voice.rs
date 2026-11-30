@@ -194,7 +194,7 @@ pub struct DeliveryProfile {
     pub settings: std::collections::BTreeMap<String, f64>,
 }
 
-/// A profile name as it is kept: trimmed, 1 to [`MAX_PROFILE_NAME_CHARS`] characters, no control
+/// A profile name as it is kept: trimmed, runs of spaces made one, 1 to [`MAX_PROFILE_NAME_CHARS`] characters, no control
 /// characters, none of `{ } \ :` (they belong to the script's marks), and not `Default`.
 pub fn clean_profile_name(text: &str) -> Result<String> {
     let name = text.trim();
@@ -213,7 +213,12 @@ pub fn clean_profile_name(text: &str) -> Result<String> {
     if is_default_name(name) {
         return Err(bad("cannot be Default, which is every voice's own profile"));
     }
-    Ok(name.to_string())
+    // Runs of spaces are one, as a script's `{use  Soft   voice}` is read.
+    Ok(name
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 /// Whether `name` is the default profile's name, without regard to case.
@@ -901,6 +906,7 @@ mod tests {
         let id = v.add_profile("  Angry ", None).unwrap();
         assert!(crate::ids::is_kind(&id, crate::ids::PROFILE));
         assert_eq!(v.profile_named("angry").unwrap().id, id);
+        assert_eq!(clean_profile_name("Soft   voice ").unwrap(), "Soft voice");
         assert!(matches!(
             v.add_profile("ANGRY", None),
             Err(Error::ProfileNameTaken(_))
